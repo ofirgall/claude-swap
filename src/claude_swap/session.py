@@ -147,6 +147,13 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
+# Where a profile goes when its account is removed, its slot is overwritten or
+# it fails validation. The profile holds the account's own conversations
+# whenever history is not shared, and nothing else holds a copy, so retiring a
+# profile moves it here instead of deleting it. Grouped by email so the next
+# profile created for that address, in any slot, takes the files back.
+ARCHIVE_DIRNAME = "session-archive"
+
 # Deferred-invalidation marker: the backup moved to a login the profile does
 # not hold while a session was live (we never pull credentials out from under
 # a running claude), so the profile must be re-bootstrapped on the next
@@ -757,6 +764,121 @@ def _adds_nothing(target: Path, candidate: Path) -> bool:
         return True
     except OSError:
         return False
+
+
+def session_archive_dir(backup_dir: Path, email: str) -> Path:
+    """Where retired profiles for ``email`` are kept, one folder per profile."""
+    return backup_dir / ARCHIVE_DIRNAME / slugify_email(email)
+
+
+def archive_session_profile(session_dir: Path, email: str) -> Path | None:
+    """Move a retired profile into the archive and strip its login.
+
+    The profile is renamed, not copied, so the move is one step and needs no
+    space. What is taken out afterwards is only what is not the account's own
+    data: ``.credentials.json`` (the login, which the caller is retiring) and
+    every link at the top level (the shared items, which lead into
+    ``~/.claude``; their targets are untouched). Everything else, including
+    ``projects/``, ``history.jsonl`` and ``.claude.json``, is kept.
+
+    Returns the archive folder, or None when there was no profile. Raises
+    ``OSError`` when the profile could not be moved; the caller then still
+    holds it in place, and must not fall back to deleting it.
+    """
+    if not session_dir.is_dir() or is_link(session_dir):
+        return None
+    backup_dir = session_dir.parent.parent
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    dest = session_archive_dir(backup_dir, email) / f"{stamp}-{session_dir.name}"
+    _mkdir_private(dest.parent)
+    os.replace(session_dir, dest)
+    try:
+        (dest / ".credentials.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+    with os.scandir(dest) as entries:
+        links = [Path(e.path) for e in entries if is_link(e.path)]
+    for link in links:
+        try:
+            remove_link(link)
+        except OSError:
+            pass
+    try:
+        (dest / SHARE_MANIFEST).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return dest
+
+
+def _history_line_key(line: str) -> tuple[int, str]:
+    """Sort key for a ``history.jsonl`` line: its ms timestamp, then the text."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return (0, line)
+    stamp = entry.get("timestamp") if isinstance(entry, dict) else None
+    return (stamp if isinstance(stamp, int) else 0, line)
+
+
+def _merge_history_file(target: Path, candidate: Path) -> None:
+    """Fold ``candidate``'s prompt-history lines into ``target``, oldest first.
+
+    ``history.jsonl`` is one prompt per line, each with a ms ``timestamp``.
+    Lines present in both are kept once.
+    """
+    lines: dict[str, None] = {}
+    for path in (target, candidate):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip():
+                lines[line] = None
+    merged = sorted(lines, key=_history_line_key)
+    atomic_write_text(target, "".join(f"{line}\n" for line in merged))
+    candidate.unlink()
+
+
+def restore_archived_profile(session_dir: Path, email: str) -> int:
+    """Move archived files for ``email`` into a freshly created profile.
+
+    Archives are taken oldest first. A file whose path is free in the profile
+    is moved there; ``history.jsonl`` is merged line by line; any other file
+    whose path is already taken stays in the archive, so nothing is
+    overwritten. Folders left empty are removed. Links inside an archive are
+    skipped, never followed. Returns how many files were restored.
+    """
+    root = session_archive_dir(session_dir.parent.parent, email)
+    if not root.is_dir():
+        return 0
+    restored = 0
+    archives = sorted(
+        p for p in root.iterdir() if p.is_dir() and not is_link(p)
+    )
+    for archive in archives:
+        for dirpath, dirnames, filenames in os.walk(archive, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if not is_link(base / d)]
+            for name in filenames:
+                src = base / name
+                if is_link(src):
+                    continue
+                rel = src.relative_to(archive)
+                dst = session_dir / rel
+                if rel == Path("history.jsonl") and dst.is_file() and not is_link(dst):
+                    _merge_history_file(dst, src)
+                    restored += 1
+                elif not dst.exists() and not is_link(dst):
+                    _mkdir_private(dst.parent)
+                    os.replace(src, dst)
+                    restored += 1
+        for dirpath, _dirnames, _filenames in os.walk(archive, topdown=False):
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+    return restored
 
 
 def _probe_env(session_dir: Path) -> dict[str, str]:
@@ -1374,7 +1496,7 @@ class SessionManager:
                     f"`claude` is on PATH, then retry."
                 )
             if verdict != "valid":
-                self._cleanup_failed_session(session_dir)
+                self._cleanup_failed_session(session_dir, email)
                 raise SessionError(
                     f"Session profile for Account-{account_num} ({email}) failed "
                     f"validation. Log in with that account and re-add it: "
@@ -1460,9 +1582,29 @@ class SessionManager:
                 f"Re-add with: cswap --add-account --slot {account_num}"
             )
 
+        fresh = not session_dir.exists()
         session_dir.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
             os.chmod(session_dir, 0o700)
+
+        # Before the seed is written, so the identity merge below keeps a
+        # restored .claude.json's own keys and only replaces its login.
+        if fresh:
+            try:
+                restored = restore_archived_profile(session_dir, email)
+            except OSError:
+                restored = 0
+                self._logger.warning(
+                    "Could not restore archived history for account %s into "
+                    "%s; it stays in %s.", account_num, session_dir,
+                    session_archive_dir(self.switcher.backup_dir, email),
+                    exc_info=True,
+                )
+            if restored:
+                self._logger.info(
+                    f"Restored {restored} archived file(s) into the session "
+                    f"profile for account {account_num}"
+                )
 
         creds_path = session_dir / ".credentials.json"
         atomic_write_text(creds_path, creds)
@@ -1505,12 +1647,25 @@ class SessionManager:
         except (json.JSONDecodeError, AttributeError):
             return True  # unknown shape — let the refresh attempt decide
 
-    def _cleanup_failed_session(self, session_dir: Path) -> None:
+    def _cleanup_failed_session(self, session_dir: Path, email: str) -> None:
         # Keychain first: claude may have partially migrated the seed, and the
-        # hashed service name can't be recomputed once the dir is gone. The
-        # stale marker is a sibling, so rmtree does not take it.
+        # hashed service name can't be recomputed once the dir is moved. The
+        # profile is archived, not deleted: a re-bootstrap that fails
+        # validation runs on a profile that may hold the account's own
+        # conversations. The stale marker is a sibling, so the move does not
+        # take it.
         delete_macos_keychain_entry(session_dir)
-        shutil.rmtree(session_dir, ignore_errors=True)
+        try:
+            archive_session_profile(session_dir, email)
+        except OSError:
+            try:
+                (session_dir / ".credentials.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._logger.warning(
+                "Could not archive the failed session profile at %s; it is "
+                "left in place without its login.", session_dir, exc_info=True,
+            )
         clear_session_stale(session_dir)
 
     # -- validation ------------------------------------------------------

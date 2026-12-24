@@ -49,6 +49,9 @@ from claude_swap.session import (
     profile_is_quiescent,
     read_session_identity,
     scan_live_sessions,
+    archive_session_profile,
+    restore_archived_profile,
+    session_archive_dir,
     session_dir_for,
     session_identity_drifted,
     slugify_email,
@@ -2629,6 +2632,38 @@ class TestGuards:
 
         assert not session_dir.exists()
         assert block_real_keychain.get_password(service, account) is None
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+    def test_remove_account_archives_the_profiles_conversations(
+        self, seeded_switcher, monkeypatch, tmp_path
+    ):
+        """With history not shared, the profile holds the account's only copy
+        of its conversations. Removing the account must not delete them."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        transcript = session_dir / "projects" / "-repo" / "abc.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('{"type":"user"}\n')
+        (session_dir / ".credentials.json").write_text(CREDS)
+        shared = tmp_path / "shared-settings.json"
+        shared.write_text("{}")
+        (session_dir / "settings.json").symlink_to(shared)
+
+        seeded_switcher.remove_account(ACCOUNT_NUM, assume_yes=True)
+
+        assert not session_dir.exists()
+        archives = list(
+            session_archive_dir(seeded_switcher.backup_dir, ACCOUNT_EMAIL).iterdir()
+        )
+        assert len(archives) == 1
+        archived = archives[0]
+        assert (archived / "projects" / "-repo" / "abc.jsonl").read_text() == (
+            '{"type":"user"}\n'
+        )
+        assert not (archived / ".credentials.json").exists(), "kept the login"
+        assert not (archived / "settings.json").exists(), "kept a shared link"
+        assert shared.read_text() == "{}", "touched a shared link's target"
 
     def test_remove_account_assume_yes_skips_prompt(self, seeded_switcher, monkeypatch):
         monkeypatch.setattr(
@@ -6204,6 +6239,40 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
 
         assert not session_dir.exists()
 
+    def test_an_invalid_profile_keeps_its_history_and_gets_it_back(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """A failed validation archives the profile instead of deleting it,
+        and the next profile built for the account takes the files back."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        transcript = session_dir / "projects" / "-repo" / "abc.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("turn\n")
+        verdict = {"loggedIn": False}
+
+        def probe(*args, **kwargs):
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(verdict), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", probe)
+        with pytest.raises(SessionError, match="failed validation"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+        assert not session_dir.exists()
+        assert session_archive_dir(seeded_switcher.backup_dir, ACCOUNT_EMAIL).is_dir()
+
+        verdict.update(
+            loggedIn=True, authMethod="claude.ai", email=ACCOUNT_EMAIL, orgId=ORG_UUID
+        )
+        got, _, _ = manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert (got / "projects" / "-repo" / "abc.jsonl").read_text() == "turn\n"
+        assert not session_archive_dir(
+            seeded_switcher.backup_dir, ACCOUNT_EMAIL
+        ).exists(), "left an emptied archive behind"
+
     def test_a_failed_persist_does_not_seed_the_profile_from_a_spent_grant(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
@@ -6461,3 +6530,71 @@ def test_session_details_put_each_session_on_its_own_line(monkeypatch):
         "\n  PID 1001  /srv/a  (CLI, pts/1)\n  PID 1002  /srv/b  (SDK)"
     )
     assert session_mod.session_details([]) == ""
+
+
+# ---------------------------------------------------------------------------
+# session archive
+# ---------------------------------------------------------------------------
+
+
+class TestSessionArchive:
+    EMAIL = "someone@example.com"
+
+    def _profile(self, backup: Path, slot: str = "1") -> Path:
+        profile = session_dir_for(backup, slot, self.EMAIL)
+        profile.mkdir(parents=True)
+        return profile
+
+    def test_no_profile_archives_nothing(self, tmp_path):
+        assert archive_session_profile(
+            session_dir_for(tmp_path, "1", self.EMAIL), self.EMAIL
+        ) is None
+
+    def test_restore_into_another_slot_merges_history_and_never_overwrites(
+        self, tmp_path
+    ):
+        old = self._profile(tmp_path, "1")
+        (old / "projects" / "p").mkdir(parents=True)
+        (old / "projects" / "p" / "a.jsonl").write_text("archived a\n")
+        (old / "projects" / "p" / "b.jsonl").write_text("archived b\n")
+        (old / "history.jsonl").write_text(
+            '{"display":"old","timestamp":1}\n{"display":"mid","timestamp":3}\n'
+        )
+        archive_session_profile(old, self.EMAIL)
+
+        new = self._profile(tmp_path, "4")
+        (new / "projects" / "p").mkdir(parents=True)
+        (new / "projects" / "p" / "b.jsonl").write_text("current b\n")
+        (new / "history.jsonl").write_text('{"display":"new","timestamp":2}\n')
+
+        restored = restore_archived_profile(new, self.EMAIL)
+
+        assert restored == 2
+        assert (new / "projects" / "p" / "a.jsonl").read_text() == "archived a\n"
+        assert (new / "projects" / "p" / "b.jsonl").read_text() == "current b\n"
+        assert [
+            json.loads(line)["display"]
+            for line in (new / "history.jsonl").read_text().splitlines()
+        ] == ["old", "new", "mid"]
+        leftovers = [
+            p for p in session_archive_dir(tmp_path, self.EMAIL).rglob("*")
+            if p.is_file()
+        ]
+        assert [p.read_text() for p in leftovers] == ["archived b\n"], (
+            "a colliding file must stay archived, not be dropped"
+        )
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+    def test_restore_skips_links(self, tmp_path):
+        outside = tmp_path / "outside.txt"
+        outside.write_text("not ours")
+        old = self._profile(tmp_path)
+        (old / "projects").mkdir()
+        (old / "projects" / "link.jsonl").symlink_to(outside)
+        archive_session_profile(old, self.EMAIL)
+
+        new = self._profile(tmp_path, "2")
+        restore_archived_profile(new, self.EMAIL)
+
+        assert not (new / "projects" / "link.jsonl").exists()
+        assert outside.read_text() == "not ours"

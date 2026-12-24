@@ -3845,17 +3845,23 @@ class ClaudeAccountSwitcher:
             )
 
     def _delete_session_profile(self, account_num: str, email: str) -> None:
-        """Remove an account's session profile dir and its keychain entry.
+        """Retire an account's session profile: archive it, drop its keychain entry.
 
         Keychain first, and unconditionally: the hashed service name is
         derived from the dir PATH, which this call always has, so the entry
         is deletable whether or not the dir is still there.
 
-        The stale marker is a SIBLING of the dir, so ``rmtree`` does not take
+        The dir is moved into the session archive rather than deleted
+        (``session.archive_session_profile``): with history not shared it
+        holds the account's own conversations, and nothing else has a copy.
+        The next profile bootstrapped for this email takes them back.
+
+        The stale marker is a SIBLING of the dir, so the move does not take
         it: clear it explicitly, or the next profile created for this same
         slot+email inherits a re-bootstrap flag nothing set for it.
         """
         from claude_swap.session import (
+            archive_session_profile,
             clear_session_stale,
             delete_macos_keychain_entry,
         )
@@ -3870,8 +3876,17 @@ class ClaudeAccountSwitcher:
         # command names again: `purge` builds its list from the profile dirs
         # that still exist, so it never reaches it either.
         delete_macos_keychain_entry(session_dir)
+        archived = None
         if session_dir.exists():
-            shutil.rmtree(session_dir, ignore_errors=True)
+            try:
+                archived = archive_session_profile(session_dir, email)
+            except OSError:
+                # Never fall back to deleting: the profile may be the only
+                # copy of the account's conversations. Its login still goes.
+                try:
+                    (session_dir / ".credentials.json").unlink(missing_ok=True)
+                except OSError:
+                    pass
         # NOT under that `if`. The marker lives OUTSIDE the dir, so it
         # outlives it: `purge` removes profile dirs (`iterdir()` + `is_dir()`)
         # and leaves the dot-file beside them by design. Early-returning on
@@ -3886,14 +3901,19 @@ class ClaudeAccountSwitcher:
             # it is wrong. The surviving stale marker also makes the next
             # run's stale arm re-fire on this slot forever.
             self._logger.warning(
-                "Could not fully remove account %s's session profile at %s; "
+                "Could not fully retire account %s's session profile at %s; "
                 "credentials are gone but the profile dir and/or its stale "
                 "marker survive (check permissions on it and its parent).",
                 account_num, session_dir,
             )
             return
+        if archived is None:
+            self._logger.info(
+                f"Removed session profile for account {account_num} at {session_dir}"
+            )
+            return
         self._logger.info(
-            f"Removed session profile for account {account_num} at {session_dir}"
+            f"Archived session profile for account {account_num} at {archived}"
         )
 
     def _init_sequence_file(self) -> None:
@@ -9945,6 +9965,21 @@ class ClaudeAccountSwitcher:
         else:
             print(dimmed("New account is active on your next message — no restart needed."))
 
+    def _archived_history_files(self) -> int:
+        """Conversation transcripts (``*.jsonl`` under ``projects/``) in the
+        session archive. Only counted for purge's confirm prompt."""
+        from claude_swap.session import ARCHIVE_DIRNAME
+
+        root = self.backup_dir / ARCHIVE_DIRNAME
+        if not root.is_dir():
+            return 0
+        try:
+            return sum(
+                1 for p in root.glob("*/*/projects/**/*.jsonl") if p.is_file()
+            )
+        except OSError:
+            return 0
+
     def _quarantined_history_files(self) -> int:
         """How many collided transcripts are parked under the backup dir.
 
@@ -10074,6 +10109,20 @@ class ClaudeAccountSwitcher:
                 )
             )
             print(dimmed("    Copy them somewhere else first if you want them."))
+        from claude_swap.session import ARCHIVE_DIRNAME
+
+        archived = self._archived_history_files()
+        if archived:
+            warning(
+                f"  - {archived} archived conversation transcript(s) of removed "
+                f"accounts in {self.backup_dir / ARCHIVE_DIRNAME}"
+            )
+            print(
+                dimmed(
+                    "    These are the ONLY copy. Copy them somewhere else "
+                    "first if you want them."
+                )
+            )
         print()
         print(dimmed("Note: This does NOT affect your current Claude Code login."))
         print()
